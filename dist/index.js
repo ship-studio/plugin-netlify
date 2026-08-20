@@ -477,6 +477,41 @@ function usePluginContext() {
   if (directCtx) return directCtx;
   throw new Error("Plugin context not available.");
 }
+const IS_WINDOWS = typeof navigator !== "undefined" && (/Windows/i.test(navigator.userAgent || "") || /Win/i.test(navigator.platform || ""));
+const WIN_SHIM_TOOLS = /* @__PURE__ */ new Set(["npm", "npx", "netlify", "yarn", "pnpm"]);
+function quoteForCmd(arg) {
+  if (arg === "" || /[\s"&|<>^()%]/.test(arg)) {
+    return '"' + arg.replace(/"/g, '""') + '"';
+  }
+  return arg;
+}
+function execTool(shell, command, args, options) {
+  if (IS_WINDOWS && WIN_SHIM_TOOLS.has(command)) {
+    const line = [command, ...args].map(quoteForCmd).join(" ");
+    return shell.exec("cmd", ["/c", line], options);
+  }
+  return shell.exec(command, args, options);
+}
+function readFile(shell, path, options) {
+  const script = `try{process.stdout.write(require('fs').readFileSync(process.argv[1],'utf8'))}catch(e){process.exit(1)}`;
+  return shell.exec("node", ["-e", script, path], options ?? { timeout: 10 });
+}
+function dirExists(shell, path, options) {
+  const script = `process.exit(require('fs').statSync(process.argv[1],{throwIfNoEntry:false})?.isDirectory()?0:1)`;
+  return shell.exec("node", ["-e", script, path], options ?? { timeout: 10 });
+}
+function writeNetlifyState(shell, siteId, options) {
+  const script = `const fs=require('fs'),p=require('path');fs.mkdirSync('.netlify',{recursive:true});fs.writeFileSync(p.join('.netlify','state.json'),process.argv[1])`;
+  return shell.exec(
+    "node",
+    ["-e", script, JSON.stringify({ siteId })],
+    { timeout: 10 }
+  );
+}
+function removeFile(shell, path, options) {
+  const script = `require('fs').rmSync(process.argv[1],{force:true})`;
+  return shell.exec("node", ["-e", script, path], { timeout: 10 });
+}
 function parseAccounts(jsonStr) {
   try {
     const data = JSON.parse(jsonStr);
@@ -513,7 +548,7 @@ function parseSitesList(data) {
 async function detectOutputDir(shell) {
   let hasPackageJson = false;
   try {
-    const result = await shell.exec("cat", ["package.json"]);
+    const result = await readFile(shell, "package.json", { timeout: 10 });
     if (result.exit_code === 0) {
       hasPackageJson = true;
       const pkg = result.stdout.toLowerCase();
@@ -530,7 +565,7 @@ async function detectOutputDir(shell) {
   const candidates = ["dist", "build", "out", ".next", "public"];
   for (const dir of candidates) {
     try {
-      const result = await shell.exec("test", ["-d", dir]);
+      const result = await dirExists(shell, dir, { timeout: 10 });
       if (result.exit_code === 0) return dir;
     } catch {
     }
@@ -542,7 +577,7 @@ async function detectNextOutputDir(shell) {
   const configFiles = ["next.config.js", "next.config.mjs", "next.config.ts"];
   for (const file of configFiles) {
     try {
-      const result = await shell.exec("cat", [file]);
+      const result = await readFile(shell, file, { timeout: 10 });
       if (result.exit_code === 0) {
         const content = result.stdout;
         const distDirMatch = content.match(/distDir\s*:\s*['"]([^'"]+)['"]/);
@@ -561,7 +596,7 @@ async function detectNextOutputDir(shell) {
 }
 async function hasBuildScript(shell) {
   try {
-    const result = await shell.exec("cat", ["package.json"]);
+    const result = await readFile(shell, "package.json", { timeout: 10 });
     if (result.exit_code !== 0) return false;
     const pkg = JSON.parse(result.stdout);
     return !!(pkg.scripts && pkg.scripts.build);
@@ -576,7 +611,7 @@ function shellEscape(arg) {
 async function checkAutoDeployStatus(shell, siteId) {
   var _a, _b;
   try {
-    const result = await netlifyApi(shell, "GET", `/sites/${siteId}`, void 0, { timeout: 15e3 });
+    const result = await netlifyApi(shell, "GET", `/sites/${siteId}`, void 0, { timeout: 15 });
     if (!result.ok) return null;
     const installationId = (_b = (_a = result.data) == null ? void 0 : _a.build_settings) == null ? void 0 : _b.installation_id;
     return !!installationId;
@@ -585,15 +620,16 @@ async function checkAutoDeployStatus(shell, siteId) {
   }
 }
 async function execNetlify(shell, args, options) {
+  if (IS_WINDOWS) {
+    return execTool(shell, "npx", ["--yes", "netlify-cli", ...args], options);
+  }
   const escaped = args.map(shellEscape).join(" ");
   return shell.exec("sh", ["-c", `ulimit -n 8192 2>/dev/null; npx --yes netlify-cli ${escaped}`], options);
 }
 async function getNetlifyToken(shell) {
+  const script = `const fs=require('fs'),os=require('os'),p=require('path');if(process.env.NETLIFY_AUTH_TOKEN){process.stdout.write(process.env.NETLIFY_AUTH_TOKEN);process.exit(0)}const h=os.homedir();const paths=[p.join(h,'Library','Preferences','netlify','config.json'),p.join(process.env.APPDATA||p.join(h,'AppData','Roaming'),'netlify','Config','config.json'),p.join(process.env.XDG_CONFIG_HOME||p.join(h,'.config'),'netlify','config.json')];for(const f of paths){try{const d=JSON.parse(fs.readFileSync(f,'utf8'));const t=d.users&&d.userId&&d.users[d.userId]&&d.users[d.userId].auth&&d.users[d.userId].auth.token;if(t){process.stdout.write(t);process.exit(0)}}catch(e){}}process.exit(1)`;
   try {
-    const result = await shell.exec("sh", [
-      "-c",
-      `python3 -c "import json;d=json.load(open('$HOME/Library/Preferences/netlify/config.json'));print(d['users'][d['userId']]['auth']['token'])" 2>/dev/null`
-    ]);
+    const result = await shell.exec("node", ["-e", script], { timeout: 10 });
     if (result.exit_code === 0 && result.stdout.trim()) {
       return result.stdout.trim();
     }
@@ -604,16 +640,20 @@ async function getNetlifyToken(shell) {
 async function netlifyApi(shell, method, path, body, options) {
   const token = await getNetlifyToken(shell);
   if (!token) throw new Error("Not authenticated");
-  const bodyFlag = body ? `-d ${shellEscape(JSON.stringify(body))}` : "";
-  const result = await shell.exec("sh", [
-    "-c",
-    `curl -s -w '\\nHTTP_STATUS:%{http_code}' -X ${method} 'https://api.netlify.com/api/v1${path}' -H 'Authorization: Bearer ${token}' -H 'Content-Type: application/json' ${bodyFlag}`
-  ], options);
-  const lines = result.stdout.trim().split("\n");
-  const statusLine = lines.pop() || "";
-  const statusMatch = statusLine.match(/HTTP_STATUS:(\d+)/);
-  const status = statusMatch ? parseInt(statusMatch[1], 10) : 0;
-  const responseBody = lines.join("\n");
+  const script = `const https=require('https');const[m,pth,tok,bd]=process.argv.slice(1);const hs={'Authorization':'Bearer '+tok,'Content-Type':'application/json'};if(bd)hs['Content-Length']=Buffer.byteLength(bd);const req=https.request({hostname:'api.netlify.com',path:'/api/v1'+pth,method:m,headers:hs},r=>{let d='';r.on('data',c=>d+=c);r.on('end',()=>{process.stdout.write(JSON.stringify({status:r.statusCode,body:d}))})});req.on('error',e=>{process.stdout.write(JSON.stringify({status:0,body:String(e.message)}))});if(bd)req.write(bd);req.end()`;
+  const result = await shell.exec(
+    "node",
+    ["-e", script, method, path, token, body ? JSON.stringify(body) : ""],
+    options
+  );
+  let status = 0;
+  let responseBody = "";
+  try {
+    const parsed = JSON.parse(result.stdout.trim());
+    status = typeof parsed.status === "number" ? parsed.status : 0;
+    responseBody = typeof parsed.body === "string" ? parsed.body : "";
+  } catch {
+  }
   let data = null;
   try {
     data = JSON.parse(responseBody);
@@ -706,7 +746,7 @@ function ConnectModal({
     setLoadingSites(true);
     setExistingSites([]);
     setSelectedExisting(null);
-    netlifyApi(shell, "GET", `/${selectedAccountSlug}/sites`, void 0, { timeout: 3e4 }).then((result) => {
+    netlifyApi(shell, "GET", `/${selectedAccountSlug}/sites`, void 0, { timeout: 30 }).then((result) => {
       if (cancelled) return;
       if (result.ok) {
         setExistingSites(parseSitesList(result.data));
@@ -748,7 +788,7 @@ function ConnectModal({
         "POST",
         `/${selectedAccountSlug}/sites`,
         body,
-        { timeout: 3e4 }
+        { timeout: 30 }
       );
       if (!createResponse.ok && sanitized) {
         createResponse = await netlifyApi(
@@ -756,7 +796,7 @@ function ConnectModal({
           "POST",
           `/${selectedAccountSlug}/sites`,
           {},
-          { timeout: 3e4 }
+          { timeout: 30 }
         );
       }
       if (!createResponse.ok) {
@@ -776,7 +816,7 @@ function ConnectModal({
       const siteUrl = (siteData == null ? void 0 : siteData.ssl_url) || `https://${actualName}.netlify.app`;
       const adminUrl = (siteData == null ? void 0 : siteData.admin_url) || `https://app.netlify.com/sites/${actualName}`;
       if (siteId) {
-        await shell.exec("sh", ["-c", `mkdir -p .netlify && echo '${JSON.stringify({ siteId })}' > .netlify/state.json`]);
+        await writeNetlifyState(shell, siteId);
       }
       const account = getSelectedAccount();
       const deployDir = outputDir.trim() || ".";
@@ -795,14 +835,14 @@ function ConnectModal({
         const canBuild = await hasBuildScript(shell);
         if (canBuild) {
           showToast("Building project...", "success");
-          const buildResult = await shell.exec("npm", ["run", "build"], { timeout: 3e5 });
+          const buildResult = await execTool(shell, "npm", ["run", "build"], { timeout: 300 });
           if (buildResult.exit_code !== 0) {
             setError(`Build failed: ${buildResult.stderr || buildResult.stdout}`);
             setLoading(false);
             return;
           }
           if (deployDir !== ".") {
-            const dirCheck = await shell.exec("test", ["-d", deployDir]);
+            const dirCheck = await dirExists(shell, deployDir, { timeout: 10 });
             if (dirCheck.exit_code !== 0) {
               setError(`Build succeeded but "${deployDir}" folder was not created. Check your framework's output settings.`);
               setLoading(false);
@@ -817,7 +857,7 @@ function ConnectModal({
           deployDir,
           "--prod",
           "--json"
-        ], { timeout: 3e5 });
+        ], { timeout: 300 });
         if (deployResult.exit_code === 0) {
           try {
             const deployData = JSON.parse(deployResult.stdout);
@@ -856,10 +896,7 @@ function ConnectModal({
         setLoading(false);
         return;
       }
-      const linkResult = await shell.exec("sh", [
-        "-c",
-        `mkdir -p .netlify && echo '${JSON.stringify({ siteId: site.id })}' > .netlify/state.json`
-      ]);
+      const linkResult = await writeNetlifyState(shell, site.id);
       if (linkResult.exit_code !== 0) {
         setError(`Failed to link: could not write .netlify/state.json`);
         setLoading(false);
@@ -1253,7 +1290,7 @@ function NetlifyToolbar() {
       const sh = shellRef.current;
       const st = storageRef.current;
       try {
-        const versionResult = await execNetlify(sh, ["--version"], { timeout: 3e4 });
+        const versionResult = await execNetlify(sh, ["--version"], { timeout: 30 });
         if (cancelled) return;
         if (versionResult.exit_code !== 0) {
           setCliStatus({ installed: false, authenticated: false });
@@ -1264,7 +1301,7 @@ function NetlifyToolbar() {
           "listAccountsForUser",
           "--data",
           "{}"
-        ], { timeout: 3e4 });
+        ], { timeout: 30 });
         if (cancelled) return;
         if (accountsResult.exit_code !== 0) {
           setCliStatus({ installed: true, authenticated: false });
@@ -1303,7 +1340,7 @@ function NetlifyToolbar() {
     let timer = null;
     async function poll() {
       try {
-        const result = await shellRef.current.exec("git", ["remote", "-v"], { timeout: 5e3 });
+        const result = await shellRef.current.exec("git", ["remote", "-v"], { timeout: 5 });
         if (cancelled) return;
         const found = result.exit_code === 0 && result.stdout.trim().length > 0;
         setHasGitRemote(found);
@@ -1337,7 +1374,7 @@ function NetlifyToolbar() {
     setInstalling(true);
     showToast("Installing Netlify CLI (this may take a moment)...", "success");
     try {
-      const result = await execNetlify(shell, ["--version"], { timeout: 12e4 });
+      const result = await execNetlify(shell, ["--version"], { timeout: 120 });
       if (result.exit_code === 0) {
         showToast("Netlify CLI installed!", "success");
         setCliStatus({ installed: true, authenticated: false });
@@ -1353,14 +1390,14 @@ function NetlifyToolbar() {
   const handleLogin = useCallback(async () => {
     showToast("Opening Netlify login...", "success");
     try {
-      const result = await execNetlify(shell, ["login"], { timeout: 12e4 });
+      const result = await execNetlify(shell, ["login"], { timeout: 120 });
       if (result.exit_code === 0) {
         const accountsResult = await execNetlify(shell, [
           "api",
           "listAccountsForUser",
           "--data",
           "{}"
-        ], { timeout: 15e3 });
+        ], { timeout: 15 });
         const parsedAccounts = accountsResult.exit_code === 0 ? parseAccounts(accountsResult.stdout) : [];
         setAccounts(parsedAccounts);
         if (parsedAccounts.length > 0) {
@@ -1386,14 +1423,14 @@ function NetlifyToolbar() {
       const canBuild = await hasBuildScript(shell);
       if (canBuild) {
         showToast("Building project...", "success");
-        const buildResult = await shell.exec("npm", ["run", "build"], { timeout: 3e5 });
+        const buildResult = await execTool(shell, "npm", ["run", "build"], { timeout: 300 });
         if (buildResult.exit_code !== 0) {
           showToast(`Build failed: ${buildResult.stderr || buildResult.stdout}`, "error");
           setIsDeploying(false);
           return;
         }
         if (deployDir !== ".") {
-          const dirCheck = await shell.exec("test", ["-d", deployDir]);
+          const dirCheck = await dirExists(shell, deployDir, { timeout: 10 });
           if (dirCheck.exit_code !== 0) {
             showToast(`Build succeeded but "${deployDir}" folder not found. Check your framework's output settings.`, "error");
             setIsDeploying(false);
@@ -1408,7 +1445,7 @@ function NetlifyToolbar() {
         deployDir,
         "--prod",
         "--json"
-      ], { timeout: 3e5 });
+      ], { timeout: 300 });
       if (result.exit_code === 0) {
         try {
           const deployData = JSON.parse(result.stdout);
@@ -1431,7 +1468,7 @@ function NetlifyToolbar() {
   }, [linked, shell, showToast, storage]);
   const handleUnlink = useCallback(async () => {
     try {
-      await shell.exec("rm", ["-f", ".netlify/state.json"]);
+      await removeFile(shell, ".netlify/state.json");
       await storage.write({});
       setLinked(null);
       setShowDropdown(false);
@@ -1443,7 +1480,7 @@ function NetlifyToolbar() {
   const handleSignOut = useCallback(async () => {
     setShowDropdown(false);
     try {
-      await execNetlify(shell, ["logout"], { timeout: 3e4 });
+      await execNetlify(shell, ["logout"], { timeout: 30 });
       await storage.write({});
       setLinked(null);
       setAccounts([]);
